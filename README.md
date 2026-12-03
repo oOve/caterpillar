@@ -4,7 +4,9 @@ Foundry module for creating snakes, looong monsters,(or even players?) . Modify 
 
 <img src="media/caterpillar.png" width=600>
 
-Create your "head" actor, edit its prototype token #1 and enable “caterpillar”, and set a length (in number of segments) #2.
+Create your "head" actor, edit its prototype token #1 and enable “caterpillar” (on the Identity tab), and set a length (in number of segments) #2.
+Requires Foundry Virtual Tabletop Version 14.
+
 Change over to the appearance tab (#3), and select images for the body and rear tokens (#4). 
 
 Drag your actor onto the scene, and it will automatically generate all the tail tokens.

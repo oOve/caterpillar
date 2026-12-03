@@ -94,7 +94,7 @@ export function vNorm(p){ // Normalize the vector p, p/||p||
  * @returns {Number}
  */
 export function vAngle(p){ // The foundry compatible 'rotation angle' to point along the vector p
-    return 90+Math.toDegrees(Math.atan2(p.y, p.x));
+    return 90+Math.atan2(p.y, p.x)*180/Math.PI;
 }
 
 
@@ -306,3 +306,25 @@ export class SimpleSpline{
     }
 }
   
+
+/**
+ * Place a number of segments at even distances along a trail.
+ * @param {Vec2[]} trail Points ordered from the leading end backwards
+ * @param {Number} count Number of segments, including the leading one
+ * @param {Number} spacing Distance between segments in pixels
+ * @returns {{x:Number, y:Number, angle:Number|null}[]|null} One entry per segment, the angle
+ *   points towards the leading end (null if undefined). Null if the trail has no length.
+ */
+export function followTrail(trail, count, spacing){
+    // Repeated points have no direction, drop them
+    const points = trail.filter((p, i) => i === 0 || p.x !== trail[i-1].x || p.y !== trail[i-1].y);
+    if (points.length < 2) return null;
+
+    const spline = new SimpleSpline(points);
+    return Array.from({length: count}, (_, i) => {
+        const t = i * spacing;
+        const {x, y} = spline.parametricPosition(t);
+        const angle = vAngle(spline.derivative(t));
+        return {x, y, angle: Number.isNaN(angle) ? null : (angle + 360) % 360};
+    });
+}

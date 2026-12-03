@@ -11,7 +11,7 @@
  ░                 ░              
  */
 import * as utils from "./utils.mjs"
-import { createSpider, moveSpider, rotateSpider } from "./spider.mjs";
+import { createSpider, moveSpider } from "./spider.mjs";
 
 const MOD_NAME = "caterpillar";
 
@@ -26,219 +26,195 @@ const FLAG_HEAD_ID    = 'head_id';
 const FLAG_BODY_TOKEN = 'body_token';
 const FLAG_REAR_TOKEN = 'rear_token';
 
+// Operation option marking updates made by this module, so they are not followed again
+const FOLLOW_OPTION = 'caterpillarFollow';
+
+// Movement IDs issued by this module, a second guard against segments following each other forever
+const ownMovements = new Set();
+
+/** Pending follow updates, one promise chain per caterpillar (keyed by head UUID) */
+const queues = new Map();
 
 /**
- * Prepend value to array 'array'
- * @param {Number} value the value to prepend
- * @param {Array} array 
- * @returns 
+ * Run tasks for one caterpillar strictly one after the other, so that a quick
+ * second movement reads the segment positions left behind by the first.
+ * @param {String} key
+ * @param {Function} task async function
  */
-function prepend(value, array) {
-  var newArray = array.slice();
-  newArray.unshift(value);
-  return newArray;
+function enqueue(key, task){
+  const next = (queues.get(key) ?? Promise.resolve())
+    .then(task)
+    .catch(err => console.error(`${MOD_NAME} |`, err));
+  queues.set(key, next);
+  next.then(()=>{ if (queues.get(key) === next) queues.delete(key); });
 }
 
-/**
- * Return true if this token is a caterpillar 'head'
- * @param {*} token The token to check whether it is a 'head' token
- * @returns Boolean
- */
-function isHead(token){
-  return token.getFlag(MOD_NAME, FLAG_ENABLED);
-}
-function isTail(token){
-  try{
-    let head = canvas.tokens.get( isHead(token)?token.id: token.getFlag(MOD_NAME, FLAG_HEAD_ID));
-    let length = head.document.getFlag(MOD_NAME, FLAG_LENGTH);
-    let index = token.getFlag(MOD_NAME, FLAG_TAIL_INDEX);
-    return index == length;
-  }
-  catch(err){
-    return false;
-  }
-}
-
-
-/**
- * Iterate either from the back in reverse, or from zero towards the length
- * @param {Number} length The total parametric length, floating point
- * @param {Number} step Stepsize, also a floating point
- * @param {Boolean} reverse If true iterate from length towards zero
- */
-function* catepillarIterator(length, step, reverse=false){
-  let p = (reverse)?length:0;
-  while (true){
-    yield p;
-    p += (reverse)?-step : step;
-  }
-}
-/**
- * Iterate from zero to len-1, or from len-1 to zero
- * @param {Number} len Iterator size, an integer
- * @param {Boolean} reverse Iterate down towards zero if true
- */
-function* reversableIterator(len, reverse=false){
-  let start = (reverse)?len-1: 0;
-  let step = (reverse)?-1:1;
-  let end = (reverse)?-1:len;
-  for (let i = start; i!=end; i+=step){
-    yield i;
-  }
-}
-
+/** Segment spacing in pixels */
 function getSpacing(token){
-  let spacing = token.getFlag(MOD_NAME, FLAG_SPACING);
-  if(!spacing){spacing = 1.0;}
-  let w = token.width;
-  
-  // V10 compatibility
-  if (w===undefined) w = token.data.width;
-  return spacing*w*canvas.grid.size;
+  const spacing = token.getFlag(MOD_NAME, FLAG_SPACING) || 1.0;
+  return spacing * token.width * token.parent.grid.size;
+}
+
+/**
+ * Find the caterpillar this token leads, if it is a head or a rear segment.
+ * @param {TokenDocument} token
+ * @returns {{head: TokenDocument, parts: TokenDocument[], isRear: Boolean}|null}
+ */
+function getCaterpillar(token){
+  const isHead = !!token.getFlag(MOD_NAME, FLAG_ENABLED);
+  const headId = isHead ? token.id : token.getFlag(MOD_NAME, FLAG_HEAD_ID);
+  const head = headId ? token.parent.tokens.get(headId) : null;
+  const tailIds = head?.getFlag(MOD_NAME, FLAG_TAIL_ITEMS);
+  if (!tailIds?.length) return null;
+
+  const isRear = !isHead && tailIds.at(-1) === token.id;
+  if (!isHead && !isRear) return null;
+
+  // Segments that were deleted by hand are skipped
+  const parts = [head, ...tailIds.map(id => token.parent.tokens.get(id))].filter(p => p);
+  return { head, parts, isRear };
+}
+
+/**
+ * Move all other segments along the path that the leading token has just travelled.
+ * @param {TokenDocument} leader The head or rear token that was moved
+ * @param {Object} movement The movement operation passed to the moveToken hook
+ */
+async function follow(leader, movement){
+  const caterpillar = getCaterpillar(leader);
+  if (!caterpillar) return;
+  const { parts, isRear } = caterpillar;
+
+  // Order the segments starting at the leading end
+  const chain = isRear ? parts.toReversed() : parts;
+  const followers = chain.slice(1);
+  if (chain[0].id !== leader.id || !followers.length) return;
+
+  const path = [movement.origin, ...movement.passed.waypoints].map(p => ({x:p.x, y:p.y}));
+  const trail = [
+    ...path.reverse(),
+    ...followers.map(t => ({x:t._source.x, y:t._source.y}))
+  ];
+  const places = utils.followTrail(trail, chain.length, getSpacing(caterpillar.head));
+  if (!places) return;
+
+  // The path tangent points towards the leading end. When the rear leads, face the other way.
+  const turn = isRear ? 180 : 0;
+  const rotationOf = (place, token) => place.angle === null ? token._source.rotation : (place.angle + turn) % 360;
+  const { elevation, level } = movement.destination;
+
+  const instructions = {};
+  followers.forEach((token, i) => {
+    const place = places[i+1];
+    const movementId = foundry.utils.randomID();
+    ownMovements.add(movementId);
+    instructions[token.id] = {
+      id: movementId,
+      destination: {
+        x: Math.round(place.x),
+        y: Math.round(place.y),
+        elevation,
+        level,
+        rotation: rotationOf(place, token)
+      },
+      constrainOptions: { ignoreWalls: true, ignoreCost: true }
+    };
+  });
+
+  const options = { [FOLLOW_OPTION]: true };
+  await Promise.all([
+    leader.update({ rotation: rotationOf(places[0], leader) }, options),
+    leader.parent.moveTokens(instructions, { ...options, autoRotate: false, showRuler: false, pan: false })
+  ]);
 }
 
 
+// Token movement. Only the user who moved the token updates the other segments.
+Hooks.on('moveToken', (token, movement, operation, user)=>{
+  if (!user.isSelf || operation[FOLLOW_OPTION] || ownMovements.delete(movement.id)) return;
 
-
-Hooks.on('preUpdateToken', (token, change, options, user_id)=>{ 
-  if(change.x === undefined && change.y === undefined && change.rotation === undefined){
-    // No change that modifies the caterpillar
-    return true;
-  }
-  if (options.worm_triggered || options.spiderTriggered){
-    // We exit, to not trigger on 'triggered' movement
-    return true;
+  if (token.getFlag(MOD_NAME, 'isSpider')){
+    enqueue(token.uuid, ()=>moveSpider(token, movement.destination));
+    return;
   }
 
-  if(token.getFlag(MOD_NAME, 'isSpider')){
-    if (change.rotation!=undefined){return rotateSpider(token,change);
-    }else{                          return moveSpider(token,change); }
+  const caterpillar = getCaterpillar(token);
+  if (caterpillar){
+    enqueue(caterpillar.head.uuid, ()=>follow(token, movement));
   }
+});
 
-  let ihead = isHead(token);
-  let itail = isTail(token);
 
-  if (ihead || itail){    
-    const HEAD_ID = (ihead)?token.id:token.getFlag(MOD_NAME, FLAG_HEAD_ID);
-    //let head = (ihead)?token: canvas.tokens.get(HEAD_ID);
-    let head = canvas.tokens.get(HEAD_ID);
-    let head_doc = head.document;
-
-    let spacing = getSpacing(head_doc);
-    let zIndex  = head.zIndex;
-
-    // This is either the head or the tail        
-    let tail_ids = head_doc.getFlag(MOD_NAME, FLAG_TAIL_ITEMS);    
-    
-    let caterpillar = tail_ids.map(id=>canvas.tokens.get(id));
-    let positions = caterpillar.map((part)=>{return {x:part.x, y:part.y};});
-
-    // V10 Compat
-    let tdata = (Number(game.version)>10)?token:token.data;
-
-    let prev_pos = {x:tdata.x, y:tdata.y};
-    let new_pos = duplicate(prev_pos);
-    if (change.x){new_pos.x = change.x;}
-    if (change.y){new_pos.y = change.y;}
-
-    if (ihead){
-      positions = prepend(new_pos, positions);
-    }else{
-      positions.push(new_pos);
-    }
-
-    let stepSize = spacing;
-    let spline = new utils.SimpleSpline(positions);
-    let updates = [];
-
-    // This is the head
-    let c_iter = catepillarIterator(spline.plen, stepSize, itail);
-    let i_iter = reversableIterator(positions.length, itail);
-    
-    for (const i of i_iter){
-      let t = c_iter.next().value;
-      let npos = spline.parametricPosition(t);
-      let angle = utils.vAngle(spline.derivative(t));
-      if (Number.isNaN(angle)){angle=0;}      
-
-      let id;
-      if (i==0){
-        id=HEAD_ID;
-      }else{
-        id=tail_ids[i-1];
-      }
-      //
-      canvas.tokens.get(id).zIndex = - positions.length + 1 - i;
-
-      updates.push({ 
-          _id : id, 
-          x: npos.x,
-          y: npos.y,
-          rotation: angle,
-          zIndex: -positions.length + 1 - i
-        });
-    }
-
-    // Remove positional update of the first element in the chain 
-    // (will either be the head or the tail, the end that was dragged.)
-    delete updates[0].x; 
-    delete updates[0].y;
-    // Execute all the accumulated updates, but mark these as "worm_triggered" to not trigger this again
-    canvas.scene.updateEmbeddedDocuments('Token', updates, {worm_triggered:true} );
+// Token rotation, only spiders react to this
+Hooks.on('updateToken', (token, change, operation, userId)=>{
+  if (userId !== game.user.id || operation[FOLLOW_OPTION]) return;
+  if (change.rotation === undefined || change.x !== undefined || change.y !== undefined) return;
+  if (token.getFlag(MOD_NAME, 'isSpider')){
+    enqueue(token.uuid, ()=>moveSpider(token));
   }
 });
 
 
 // Delete token
-Hooks.on('deleteToken', (token, options, user_id)=>{
-  if (!game.user.isGM)return true;
+Hooks.on('deleteToken', (token, options, userId)=>{
+  if (!game.users.activeGM?.isSelf) return;
 
-  if (token.getFlag(MOD_NAME, FLAG_TAIL_ITEMS)){
-    let tail = token.getFlag(MOD_NAME, FLAG_TAIL_ITEMS);
-    canvas.scene.deleteEmbeddedDocuments('Token', tail);
+  const children = [
+    ...(token.getFlag(MOD_NAME, FLAG_TAIL_ITEMS) ?? []),
+    ...(token.getFlag(MOD_NAME, 'spiderLegs') ?? [])
+  ].filter(id => token.parent.tokens.has(id));
+
+  if (children.length){
+    token.parent.deleteEmbeddedDocuments('Token', children);
   }
-
-  if (token.getFlag(MOD_NAME, 'isSpider')){
-    canvas.scene.deleteEmbeddedDocuments('Token', token.getFlag(MOD_NAME, 'spiderLegs'));
-  }
-
 });
 
+
+/** Create the body and rear tokens behind a newly placed head */
+async function createTail(token){
+  const spacing = getSpacing(token);
+  const len = token.getFlag(MOD_NAME, FLAG_LENGTH);
+  const tail = [];
+
+  for (let i = 1; i <= len; ++i){
+    const data = token.toObject();
+    delete data._id;
+    delete data._movementHistory;
+    delete data.flags[MOD_NAME][FLAG_TAIL_ITEMS];
+    Object.assign(data.flags[MOD_NAME], {
+      tail: true,
+      [FLAG_TAIL_INDEX]: i,
+      [FLAG_ENABLED]: false,
+      [FLAG_HEAD_ID]: token.id
+    });
+    data.y = Math.round(data.y + spacing*i);
+    data.sort = data.sort - i; // Keep each segment below the one in front of it
+
+    const img = token.getFlag(MOD_NAME, (i<len) ? FLAG_BODY_TOKEN : FLAG_REAR_TOKEN);
+    if (img){
+      data.texture.src = img;
+      // A dynamic token ring would otherwise draw its own subject instead of this image
+      if (data.ring) data.ring.enabled = false;
+    }
+    tail.push(data);
+  }
+
+  const created = await token.parent.createEmbeddedDocuments("Token", tail);
+  await token.setFlag(MOD_NAME, FLAG_TAIL_ITEMS, created.map(t => t.id));
+}
 
 
 // Create token
-Hooks.on('createToken', (token, options, user_id)=>{
-  if (!game.user.isGM)return true;
-  if (token.getFlag(MOD_NAME, "enabled") && token.getFlag(MOD_NAME, FLAG_LENGTH)){
-    let spacing = getSpacing(token);
+Hooks.on('createToken', (token, options, userId)=>{
+  if (!game.users.activeGM?.isSelf) return;
 
-    // We need to create a catepillar
-    let len = token.getFlag(MOD_NAME, FLAG_LENGTH);
-    let tail = [];
-    
-    for (let i = 1; i <= len; ++i){
-      let t = duplicate(token);
-      t.y +=  spacing * (i);
-      t.flags.caterpillar.tail = true;
-      t.flags.caterpillar.tail_index = i;
-      t.flags.caterpillar.enabled = false;
-      t.flags.caterpillar.head_id = token.id
-      t.img = token.getFlag(MOD_NAME, (i<len)?FLAG_BODY_TOKEN:FLAG_REAR_TOKEN );
-      tail.push(t);
-    }
-    canvas.scene.createEmbeddedDocuments("Token", tail).then((tokens)=>{
-      token.setFlag(MOD_NAME, FLAG_TAIL_ITEMS, tokens.map( tok=>tok.id ) );
-    });
+  if (token.getFlag(MOD_NAME, FLAG_ENABLED) && token.getFlag(MOD_NAME, FLAG_LENGTH)){
+    createTail(token);
   }
-
   if (token.getFlag(MOD_NAME, "isSpider")){
-    console.warn("Spidertiem!!");
     createSpider(token);
   }
-
 });
-
-
 
 
 // Settings:
@@ -254,141 +230,76 @@ Hooks.once("init", () => {
 });
 
 
-
-
-
-function imageSelector( app, flag_name, title ){
-  let data_path = 'flags.'+MOD_NAME+'.'+flag_name;
-  
-  let flags = app.token.flags;
-  if (flags === undefined) flags = app.token.data.flags;
-  
-  let grp = document.createElement('div');
-  grp.classList.add('form-group');
-  let label = document.createElement('label');
-  label.innerText = title;  
-  let fields = document.createElement('div');
+function createFormGroup(title, ...inputs){
+  const group = document.createElement('div');
+  group.classList.add('form-group', MOD_NAME);
+  const label = document.createElement('label');
+  label.textContent = title;
+  const fields = document.createElement('div');
   fields.classList.add('form-fields');
-  
-  const button = document.createElement("button");
-  button.classList.add("file-picker");
-  button.type = "button";
-  button.title = "Browse Files";
-  button.tabindex = "-1";
-  button.dataset.target = data_path;
-  button['data-type'] = "imagevideo";
-  button['data-target'] = data_path;
- 
-  button.onclick = app._activateFilePicker.bind(app);
-  
-  let bi = document.createElement('i');
-  bi.classList.add('fas');
-  bi.classList.add('fa-file-import');
-  bi.classList.add('fa-fw');
-  
-
-  const inpt = document.createElement("input");  
-  inpt.name = data_path;
-  inpt.classList.add("image");
-  inpt.type = "text";
-  inpt.title = title;
-  inpt.placeholder = "path/image.png";
-  // Insert the flags current value into the input box  
-  if (flags?.[MOD_NAME]?.[flag_name]){
-    inpt.value=flags?.[MOD_NAME]?.[flag_name];
-  }
-  
-  button.append(bi);
-
-  grp.append(label);
-  grp.append(fields);
-  
-  fields.append(button);
-  fields.append(inpt);
-  return grp;
+  fields.append(...inputs);
+  group.append(label, fields);
+  return group;
 }
 
-function createLabel(text){
+function imageSelector(token, flagName, title){
+  const picker = foundry.applications.elements.HTMLFilePickerElement.create({
+    name: `flags.${MOD_NAME}.${flagName}`,
+    type: "imagevideo",
+    value: token.flags?.[MOD_NAME]?.[flagName] ?? ""
+  });
+  return createFormGroup(title, picker);
+}
+
+function numberInput(token, flagName, defaultValue, step){
+  const input = document.createElement('input');
+  input.name = `flags.${MOD_NAME}.${flagName}`;
+  input.type = 'number';
+  input.step = step;
+  input.value = token.flags?.[MOD_NAME]?.[flagName] || defaultValue;
+  return input;
+}
+
+function inlineLabel(text){
   const label = document.createElement('label');
   label.textContent = text;
   return label;
 }
-function createDiv(classes){
-  const div = document.createElement('div');
-  for (let c of classes){div.classList.add(c);}
-  return div;
-}
-
-function textBoxConfig(parent, app, flag_name, title, type="number",
-                       placeholder=null, default_value=null, step=null)
-{ 
-  let flags = app.token.flags;
-  if (flags === undefined) flags = app.token.data.flags;
-
-  parent.append(createLabel(title));
-  const input = document.createElement('input');
-  input.name = 'flags.'+MOD_NAME+'.'+flag_name;
-  input.type = type;  
-  if(step) input.step = step;
-  if(placeholder) input.placeholder = placeholder;
-
-  if(flags?.[MOD_NAME]?.[flag_name]){
-    input.value=flags?.[MOD_NAME]?.[flag_name];
-  }
-  else if(default_value!=null){
-    input.value = default_value;
-  }
-  parent.append(input);
-}
 
 
-
-
-// Hook into the token config render
-Hooks.on("renderTokenConfig", (app, html) => {
+/** Add our fields to the token configuration of a placed token or a prototype token */
+function renderConfig(app, element){
   if (!game.user.isGM) return;
-  
-  let flags = app.token.flags;
-  if (flags === undefined) flags = app.token.data.flags;
 
-  // Create a new form group
-  const formGroup = createDiv(["form-group","slim"]);
-  // Create a label for this setting
-  const label = createLabel("Caterpillar");
-  formGroup.prepend(label);
+  const token = app.token;
+  const identity = element.querySelector(".tab[data-tab='identity']");
+  const appearance = element.querySelector(".tab[data-tab='appearance']");
+  if (!identity || !appearance) return;
 
-  // Create a form fields container
-  const formFields = createDiv(["form-fields"]);
-  formGroup.append(formFields);
+  // Parts can be re-rendered, don't add the fields twice
+  if (!identity.querySelector(`.form-group.${MOD_NAME}`)){
+    const enable = document.createElement("input");
+    enable.name = `flags.${MOD_NAME}.${FLAG_ENABLED}`;
+    enable.type = 'checkbox';
+    enable.title = 'Enable caterpillar control on this token.';
+    enable.checked = !!token.flags?.[MOD_NAME]?.[FLAG_ENABLED];
 
-  const label1 = createLabel("Enable");
-  formFields.append(label1);
-
-  const enableBox = document.createElement("input");
-  enableBox.name = 'flags.'+MOD_NAME+'.enabled';
-  enableBox.type = 'checkbox';
-  enableBox.title = 'Enable caterpillar control on this token.';
-  if (flags?.[MOD_NAME]?.[FLAG_ENABLED]){
-    enableBox.checked = true;
+    identity.append(createFormGroup("Caterpillar",
+      inlineLabel("Enable"), enable,
+      inlineLabel("Length"), numberInput(token, FLAG_LENGTH, 10, 1),
+      inlineLabel("Spacing"), numberInput(token, FLAG_SPACING, .75, .05)
+    ));
   }
-  formFields.append(enableBox);
 
-  textBoxConfig(formFields, app, FLAG_LENGTH, 'Length', 'number', undefined, 10, 1 );
-  textBoxConfig(formFields, app, FLAG_SPACING, 'Spacing', 'number', undefined, .75, .05 );
- 
-  const cat_body = imageSelector(app, FLAG_BODY_TOKEN, "Token for Caterpillar body");
-  const cat_rear = imageSelector(app, FLAG_REAR_TOKEN, "Token for Caterpillar rear");
-  
-  
-  // Add the form group to the bottom of the Identity tab
-  html[0].querySelector("div[data-tab='character']").append(formGroup);
+  if (!appearance.querySelector(`.form-group.${MOD_NAME}`)){
+    appearance.append(
+      imageSelector(token, FLAG_BODY_TOKEN, "Token for Caterpillar body"),
+      imageSelector(token, FLAG_REAR_TOKEN, "Token for Caterpillar rear")
+    );
+  }
 
-  // And add the token image selectors to the 'apperance' tab
-  html[0].querySelector("div[data-tab='appearance']").append(cat_body);
-  html[0].querySelector("div[data-tab='appearance']").append(cat_rear);
-
-  // Set the apps height correctly
   app.setPosition();
-  
-});
+}
 
+Hooks.on("renderTokenConfig", renderConfig);
+Hooks.on("renderPrototypeTokenConfig", renderConfig);

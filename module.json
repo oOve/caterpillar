@@ -1,42 +1,36 @@
 {
-    "id": "caterpillar",
-    "title": "Caterpillar, and other looong mobs",
-    "description": "Adds a token config to create long and connected monsters, as a series of tokens that follow each other.",
-    "version": "10.0.1",
-    "compatibility": {
-        "minimum": "10",
-        "verified": "10"},
-    "author": "Dr. O_o",
-    "authors": [{
-        "name": "Dr. O_o",
-        "discord": "Ove#4315",
-        "patreon": "https://www.patreon.com/drO_o"
-        }],
-    "dependencies":[],
-    "relationships": {},
-    "socket": false,
-    "esmodules": ["./scripts/caterpillar.mjs"],    
-    "url": "https://github.com/oOve/caterpillar",
-    "download": "https://github.com/oOve/caterpillar/archive/10.0.1.zip",
-    "manifest": "https://github.com/oOve/caterpillar/releases/latest/download/module.json",
-    "license": "LICENSE",
-    "readme": "README.md",
-    "styles":[],
-    "packs": [
-        {
-            "name": "caterpillar",
-            "label": "Caterpillars",
-            "path": "./packs/caterpillar.db",
-            "system": "5e",
-            "type": "Actor"
-        }
-    ],
-    "media": [
-        {
-          "type": "cover",
-          "url": "https://github.com/oOve/caterpillar/tree/main/media/cover.png",
-          "caption": "Caterpillar - loong mobs"
-        }
-    ],
-    "library": false
-  }
+  "id": "caterpillar",
+  "title": "Caterpillar, and other looong mobs",
+  "description": "Adds a token config to create long and connected monsters, as a series of tokens that follow each other.",
+  "version": "14.0.0",
+  "compatibility": {
+    "minimum": "14",
+    "verified": "14"
+  },
+  "authors": [
+    {
+      "name": "Dr. O_o",
+      "discord": "Ove#4315",
+      "patreon": "https://www.patreon.com/drO_o"
+    }
+  ],
+  "relationships": {},
+  "socket": false,
+  "esmodules": [
+    "./scripts/caterpillar.mjs"
+  ],
+  "url": "https://github.com/xherbert02-commits/caterpillar",
+  "download": "https://github.com/xherbert02-commits/caterpillar/archive/refs/tags/14.0.0.zip",
+  "manifest": "https://github.com/xherbert02-commits/caterpillar/releases/latest/download/module.json",
+  "license": "LICENSE",
+  "readme": "README.md",
+  "styles": [],
+  "media": [
+    {
+      "type": "cover",
+      "url": "https://raw.githubusercontent.com/xherbert02-commits/caterpillar/main/media/cover.png",
+      "caption": "Caterpillar - loong mobs"
+    }
+  ],
+  "library": false
+}
